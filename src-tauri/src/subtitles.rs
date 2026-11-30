@@ -44,6 +44,80 @@ fn normalize_token(s: &str) -> String {
         .to_string()
 }
 
+/// Bereinigt überlappende oder rückwärts laufende Whisper-Zeitstempel, sodass ASS-Karaoke-Zeilen
+/// niemals flackern oder sich gegenseitig überlagern.
+pub fn enforce_monotonic_words(words: &mut [WordSegment]) {
+    const MIN_WORD_DUR: f64 = 0.06;
+    let mut last_end = 0.0f64;
+    for w in words.iter_mut() {
+        let raw_start = if w.start.is_finite() { w.start } else { last_end };
+        let raw_end = if w.end.is_finite() { w.end } else { raw_start + MIN_WORD_DUR };
+        w.start = raw_start.max(last_end).max(0.0);
+        w.end = raw_end.max(w.start + MIN_WORD_DUR);
+        last_end = w.end;
+    }
+}
+
+fn is_trailing_function_word(word: &str) -> bool {
+    let norm = normalize_token(word);
+    matches!(
+        norm.as_str(),
+        "der" | "die" | "das" | "den" | "dem" | "des"
+            | "ein" | "eine" | "einen" | "einem" | "einer"
+            | "und" | "oder" | "aber" | "zu" | "im" | "in" | "am" | "an" | "auf" | "mit" | "von" | "für"
+            | "a" | "the" | "of" | "to" | "and" | "or" | "on" | "for" | "at" | "by" | "with"
+    )
+}
+
+fn ends_with_clause_punct(word: &str) -> bool {
+    let t = word.trim();
+    t.ends_with('.')
+        || t.ends_with('!')
+        || t.ends_with('?')
+        || t.ends_with(',')
+        || t.ends_with(';')
+        || t.ends_with(':')
+        || t.ends_with('…')
+}
+
+/// Teilt Wörter in natürlich lesbare Karaoke-Gruppen (bis `max_words`), respektiert Satzzeichen,
+/// Sprechpausen (>= 0.45s) und vermeidet isolierte Funktionswörter am Zeilenende.
+pub fn chunk_words_naturally(words: &[WordSegment], max_words: usize) -> Vec<Vec<WordSegment>> {
+    let limit = max_words.max(1);
+    let mut chunks: Vec<Vec<WordSegment>> = Vec::new();
+    let mut current: Vec<WordSegment> = Vec::new();
+
+    for (idx, w) in words.iter().enumerate() {
+        current.push(w.clone());
+
+        let has_next = idx + 1 < words.len();
+        let next_gap = if has_next {
+            words[idx + 1].start - w.end
+        } else {
+            0.0
+        };
+
+        let at_limit = current.len() >= limit;
+        let clause_break = ends_with_clause_punct(&w.word);
+        let pause_break = has_next && next_gap >= 0.45;
+        let function_word_wrap = has_next
+            && limit >= 3
+            && current.len() == limit - 1
+            && next_gap < 0.35
+            && !ends_with_clause_punct(&words[idx + 1].word)
+            && is_trailing_function_word(&words[idx + 1].word);
+
+        if at_limit || clause_break || pause_break || function_word_wrap {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// Passt die Zeitstempel der bestehenden Whisper-Wörter an einen korrigierten Text an.
 pub fn align_words_with_edited_text(
     orig_segments: &[TranscriptSegment],
@@ -295,6 +369,8 @@ pub fn generate_ass_with_options(
         }
     }
 
+    enforce_monotonic_words(&mut all_words);
+
     let margin_v = match opts.position.to_lowercase().as_str() {
         "center" | "middle" => 820,
         "top" => 1450,
@@ -315,7 +391,8 @@ pub fn generate_ass_with_options(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,{font},{scaled_font_size:.1},{prim_color},&H000000FF,{outline_color},&H80000000,-1,0,0,0,100,100,1,0,1,{scaled_outline},2,2,40,40,{margin_v},1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
     );
 
-    for chunk in all_words.chunks(max_words) {
+    let chunks = chunk_words_naturally(&all_words, max_words);
+    for chunk in &chunks {
         for (active_idx, target_word) in chunk.iter().enumerate() {
             let start_t = format_ass_time(target_word.start);
             let end_t = format_ass_time(target_word.end);

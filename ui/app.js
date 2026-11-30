@@ -665,9 +665,14 @@ function buildStudioCardHtml(clip, cardSig) {
                         <textarea name="transcript" rows="2" placeholder="Untertiteltext bearbeiten..." class="w-full bg-slate-900 border border-slate-700 rounded-md px-3 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500">${escapeHtml(clip.transcript || '')}</textarea>
                     </div>
 
-                    <button type="button" onclick="openCropModal('${clip.clip_id}', '${escapeJs(clip.streamer)}', '${escapeJs(clip.title || '')}')" class="w-full py-2.5 px-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white rounded text-xs font-semibold transition flex items-center justify-center gap-2">
-                        ${SVG_ICONS.crop} Clip Editor
-                    </button>
+                    <div class="grid grid-cols-2 gap-2">
+                        <button type="button" onclick="openCropModal('${clip.clip_id}', '${escapeJs(clip.streamer)}', '${escapeJs(clip.title || '')}')" class="w-full py-2.5 px-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white rounded text-xs font-semibold transition flex items-center justify-center gap-1.5">
+                            ${SVG_ICONS.crop} Clip Editor
+                        </button>
+                        <button type="button" onclick="openPostCopyModal('${clip.clip_id}')" class="w-full py-2.5 px-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-amber-300 rounded text-xs font-semibold transition flex items-center justify-center gap-1.5" title="Fertige Titel, Beschreibungen & Hashtags für TikTok, Shorts & Reels kopieren">
+                            <span>Post-Text</span>
+                        </button>
+                    </div>
                 </div>
 
                 <div class="pt-4 border-t border-slate-800 flex flex-col gap-2">
@@ -3266,6 +3271,78 @@ async function downloadRawVideo(clipId, btn, evt) {
                 return;
             }
 
+            if (bannerStyle === 'title_comic') {
+                const upper = bannerText.toUpperCase();
+                ctx.translate(135, stickerY);
+                ctx.rotate(-3 * Math.PI / 180);
+                ctx.font = `900 ${Math.round(fontSize * 1.12)}px sans-serif`;
+                for (let d = 3; d >= 1; d--) {
+                    ctx.strokeStyle = '#0b0f17';
+                    ctx.lineWidth = 3.5;
+                    ctx.strokeText(upper, d, d);
+                    ctx.fillStyle = '#0b0f17';
+                    ctx.fillText(upper, d, d);
+                }
+                ctx.strokeStyle = '#0b0f17';
+                ctx.lineWidth = 3.5;
+                ctx.strokeText(upper, 0, 0);
+                ctx.fillStyle = '#ffe52d';
+                ctx.fillText(upper, 0, 0);
+                ctx.restore();
+                return;
+            }
+
+            if (bannerStyle === 'title_arena') {
+                const upper = bannerText.toUpperCase();
+                ctx.font = `900 ${fontSize}px sans-serif`;
+                const tw = ctx.measureText(upper).width;
+                const aw = Math.min(248, Math.max(120, tw + 30));
+                const ah = Math.round(24 * sizeScale);
+                const ax = (270 - aw) / 2;
+                const ay = stickerY - ah / 2;
+                const skew = 6;
+                ctx.fillStyle = '#121d30';
+                ctx.beginPath();
+                ctx.moveTo(ax + skew, ay);
+                ctx.lineTo(ax + aw + skew, ay);
+                ctx.lineTo(ax + aw - skew, ay + ah);
+                ctx.lineTo(ax - skew, ay + ah);
+                ctx.closePath();
+                ctx.fill();
+                ctx.fillStyle = '#25baff';
+                ctx.beginPath();
+                ctx.moveTo(ax + skew - 5, ay);
+                ctx.lineTo(ax + skew, ay);
+                ctx.lineTo(ax - skew, ay + ah);
+                ctx.lineTo(ax - skew - 5, ay + ah);
+                ctx.closePath();
+                ctx.fill();
+                ctx.fillStyle = '#dfff00';
+                ctx.fillText(upper, 135, stickerY);
+                ctx.restore();
+                return;
+            }
+
+            if (bannerStyle === 'title_neon_punch') {
+                const upper = bannerText.toUpperCase();
+                ctx.font = `900 ${fontSize}px sans-serif`;
+                const tw = ctx.measureText(upper).width;
+                const nw = Math.min(248, Math.max(110, tw + 24));
+                const nh = Math.round(22 * sizeScale);
+                ctx.fillStyle = '#ccff00';
+                ctx.beginPath();
+                if (ctx.roundRect) {
+                    ctx.roundRect((270 - nw) / 2, stickerY - nh / 2, nw, nh, 5);
+                } else {
+                    ctx.rect((270 - nw) / 2, stickerY - nh / 2, nw, nh);
+                }
+                ctx.fill();
+                ctx.fillStyle = '#10151d';
+                ctx.fillText(upper, 135, stickerY);
+                ctx.restore();
+                return;
+            }
+
             ctx.shadowColor = 'rgba(0,0,0,0.5)';
             ctx.shadowBlur = 8;
 
@@ -4167,7 +4244,51 @@ async function importTwitchClipToStudio(index, mode, btn) {
             }
         });
 
+        async function openPostCopyModal(clipId) {
+            const modal = document.getElementById('post-copy-modal');
+            if (!modal) return;
+            try {
+                const resp = await apiFetch(`/api/clip/${encodeURIComponent(clipId)}/post-copy`);
+                const data = await resp.json();
+                if (!data || !data.copy) throw new Error(data?.error || 'Keine Daten');
+                ['tiktok', 'youtube_shorts', 'instagram_reels'].forEach(p => {
+                    const el = document.getElementById('post-copy-' + p);
+                    if (el && data.copy[p]) el.value = data.copy[p].full_text || '';
+                });
+                modal.classList.remove('hidden');
+                modal.classList.add('flex');
+                modal.style.display = 'flex';
+            } catch (e) {
+                alert('Post-Text konnte nicht geladen werden: ' + e);
+            }
+        }
+
+        function closePostCopyModal() {
+            const modal = document.getElementById('post-copy-modal');
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+                modal.style.display = 'none';
+            }
+        }
+
+        async function copyPlatformPostText(platform) {
+            const el = document.getElementById('post-copy-' + platform);
+            if (!el) return;
+            try {
+                await navigator.clipboard.writeText(el.value);
+                showToast('Post-Text in die Zwischenablage kopiert!', 'success');
+            } catch (_) {
+                el.select();
+                document.execCommand('copy');
+                showToast('Post-Text kopiert!', 'success');
+            }
+        }
+
         // Explicitly attach all interactive functions to window
+        window.openPostCopyModal = openPostCopyModal;
+        window.closePostCopyModal = closePostCopyModal;
+        window.copyPlatformPostText = copyPlatformPostText;
         window.exportAllReadyClips = exportAllReadyClips;
         window.switchTab = switchTab;
         window.addStreamerFromForm = addStreamerFromForm;

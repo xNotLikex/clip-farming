@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use tauri::AppHandle;
 
+use crate::burned_subtitles::detect_burned_subtitles;
 use crate::config::{get_autopilot_settings, get_metadata_dir, get_raw_clips_dir, load_config};
 use crate::db::{
     get_clip_by_id, get_pending_clips, update_clip_error, update_clip_rendered, update_clip_status,
@@ -132,7 +133,8 @@ pub async fn process_single_clip_inner(
         serde_json::json!({})
     };
 
-    let sub_position = meta_val
+    let has_manual_sub_pos = meta_val.get("sub_position").and_then(|v| v.as_str()).is_some();
+    let mut sub_position = meta_val
         .get("sub_position")
         .and_then(|v| v.as_str())
         .unwrap_or("bottom")
@@ -240,6 +242,37 @@ pub async fn process_single_clip_inner(
         }
 
         if !segments.is_empty() {
+            if meta_val.get("burned_captions_detected").is_none() {
+                let raw_clone = raw_path.clone();
+                let dur = probe_video(&raw_path).duration;
+                let has_burned = tokio::task::spawn_blocking(move || {
+                    detect_burned_subtitles(&raw_clone, dur)
+                })
+                .await
+                .unwrap_or(false);
+
+                if let Some(obj) = meta_val.as_object_mut() {
+                    obj.insert(
+                        "burned_captions_detected".to_string(),
+                        Value::Bool(has_burned),
+                    );
+                    if has_burned && !has_manual_sub_pos && sub_position == "bottom" {
+                        sub_position = "middle".to_string();
+                        obj.insert(
+                            "sub_position".to_string(),
+                            Value::String(sub_position.clone()),
+                        );
+                        mgr.log(&format!(
+                            "[i] Eingebrannte Stream-Untertitel bei {clip_id} erkannt -> verschiebe ASS-Untertitel nach 'Mitte'."
+                        ));
+                    }
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&meta_val) {
+                    let _ = std::fs::create_dir_all(get_metadata_dir());
+                    let _ = std::fs::write(&meta_path, pretty);
+                }
+            }
+
             let p = get_metadata_dir().join(format!("{clip_id}.ass"));
             let sub_opts = SubtitleOptions {
                 position: sub_position.clone(),

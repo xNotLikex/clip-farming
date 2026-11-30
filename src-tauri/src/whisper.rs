@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::os::windows::process::CommandExt;
 
 use crate::config::{get_models_dir, load_config, resolve_binary};
-use crate::subtitles::{TranscriptSegment, WordSegment};
+use crate::subtitles::{enforce_monotonic_words, TranscriptSegment, WordSegment};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -97,10 +97,26 @@ pub fn extract_wav_16k(video_path: &Path, wav_path: &Path) -> Result<(), String>
     Ok(())
 }
 
+/// Prüft, ob ein alleinstehendes Wort ein reines Sprach-Füllwort (z.B. "äh", "ähm", "uh", "erm") ist.
+/// Hinweis: Wörter wie "um" oder "er" werden NICHT gefiltert, da sie im Deutschen reguläre Wörter sind.
+pub fn is_filler_word(s: &str) -> bool {
+    let clean = s
+        .trim()
+        .trim_matches(|c: char| ".,!?:;\"'()[]{}*…-".contains(c))
+        .to_lowercase();
+    matches!(
+        clean.as_str(),
+        "uh" | "uhh" | "uhhh" | "uhm" | "uhmm" | "umm" | "erm" | "eh" | "äh" | "ähh" | "ähhh" | "ähm" | "öhm" | "hm" | "hmm" | "mhm"
+    )
+}
+
 /// Prüft, ob ein Wort oder Token ein nicht-verbaler Sound- oder Reaktionseffekt ist (z.B. *lachen*, [Lachen], [laughter], [Musik]).
 pub fn is_reaction_or_sound_effect(s: &str) -> bool {
-    let t = s
-        .trim()
+    let trimmed = s.trim();
+    if is_filler_word(trimmed) {
+        return true;
+    }
+    let t = trimmed
         .trim_matches(|c: char| c == '*' || c == '[' || c == ']' || c == '(' || c == ')' || c == '{' || c == '}' || c == '.' || c == '!' || c == '?' || c == ',' || c == '"' || c == '\'');
     let lower = t.to_lowercase();
     matches!(
@@ -254,6 +270,8 @@ pub fn parse_whisper_json(json_str: &str) -> Result<Vec<TranscriptSegment>, Stri
         if words.is_empty() {
             continue;
         }
+
+        enforce_monotonic_words(&mut words);
 
         let clean_text = words
             .iter()

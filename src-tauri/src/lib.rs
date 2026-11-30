@@ -1,3 +1,4 @@
+pub mod burned_subtitles;
 pub mod commands;
 pub mod config;
 pub mod db;
@@ -5,6 +6,7 @@ pub mod gpu;
 pub mod layout;
 pub mod models;
 pub mod pipeline;
+pub mod post_copy;
 pub mod state;
 pub mod sticker;
 pub mod subtitles;

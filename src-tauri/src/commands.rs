@@ -15,6 +15,7 @@ use crate::gpu::{detect_gpus, get_encoder_catalog, select_best_encoder, EncoderP
 use crate::layout::generate_thumbnail;
 use crate::models::DashboardData;
 use crate::pipeline::{process_all_pending, process_single_clip, run_twitch_harvest};
+use crate::post_copy::build_clip_post_copy;
 use crate::state::{cancel_active_render, cancel_all_active_tasks, status_manager};
 use crate::twitch::{
     download_clip_file, harvest_channel, normalize_gql_time_filter, query_twitch_clips,
@@ -378,6 +379,40 @@ pub async fn api_proxy(
         if let Some(cid) = rest.strip_suffix("/detect-cam") {
             let _ = cid;
             return Ok(json!({ "detected": false, "box": null }).to_string());
+        }
+        if let Some(cid) = rest.strip_suffix("/post-copy") {
+            let cid = url_decode_simple(cid);
+            let clip = get_clip_by_id(&cid)?
+                .ok_or_else(|| format!("Clip {cid} nicht gefunden."))?;
+            let meta_path = get_metadata_dir().join(format!("{cid}.json"));
+            let meta: Value = if meta_path.exists() {
+                std::fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            let title = meta
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or(clip.ai_title)
+                .unwrap_or(clip.original_title);
+            let hook = meta
+                .get("sticker_text")
+                .or_else(|| meta.get("hook_text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let transcript = meta
+                .get("edited_transcript")
+                .or_else(|| meta.get("transcript"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let bundle = build_clip_post_copy(&clip.streamer, &title, hook, transcript);
+            return serde_json::to_string(&json!({ "success": true, "ok": true, "copy": bundle }))
+                .map_err(|e| e.to_string());
         }
         if let Some(cid) = rest.strip_suffix("/save-crop") {
             let cid = url_decode_simple(cid);

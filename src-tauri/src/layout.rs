@@ -445,6 +445,51 @@ pub struct RenderOptions {
     pub streamer_name: Option<String>,
 }
 
+/// Prüft, ob gemessener Audio-/Video-Drift innerhalb der 40ms-QA-Toleranz liegt.
+pub fn is_av_sync_ok(drift_ms: f64) -> bool {
+    drift_ms.is_finite() && drift_ms.abs() <= 40.0
+}
+
+/// Misst den Startzeit-Drift (in ms) zwischen Audio- und Video-Stream einer gerenderten MP4 via ffprobe.
+pub fn measure_av_sync_drift_ms(video_path: &Path) -> Option<f64> {
+    let ffprobe = resolve_binary("ffprobe");
+    let mut cmd = Command::new(&ffprobe);
+    cmd.args(["-v", "quiet", "-print_format", "json", "-show_streams"])
+        .arg(video_path);
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let data = serde_json::from_slice::<Value>(&output.stdout).ok()?;
+    let streams = data.get("streams")?.as_array()?;
+
+    let mut video_start: Option<f64> = None;
+    let mut audio_start: Option<f64> = None;
+
+    for s in streams {
+        let kind = s.get("codec_type").and_then(|v| v.as_str());
+        let start = s
+            .get("start_time")
+            .and_then(|v| v.as_str().and_then(|x| x.parse::<f64>().ok()).or_else(|| v.as_f64()));
+        if let (Some(k), Some(st)) = (kind, start) {
+            if k == "video" && video_start.is_none() {
+                video_start = Some(st);
+            } else if k == "audio" && audio_start.is_none() {
+                audio_start = Some(st);
+            }
+        }
+    }
+
+    match (video_start, audio_start) {
+        (Some(v), Some(a)) => Some((a - v) * 1000.0),
+        _ => None,
+    }
+}
+
 /// Rendert den fertigen 9:16 Short mit Hardware-Encoder-Fallback und Live-Progress.
 pub fn render_short<F>(opts: &RenderOptions, mut on_progress: F) -> Result<PathBuf, String>
 where
@@ -694,6 +739,14 @@ where
             }
             replace_with_retry(&temp_output_file, &output_file)?;
             let _ = generate_thumbnail(&opts.clip_id, true);
+            if let Some(drift_ms) = measure_av_sync_drift_ms(&output_file) {
+                if !is_av_sync_ok(drift_ms) {
+                    crate::state::status_manager().log(&format!(
+                        "[QA Warnung] A/V-Sync Drift für {} beträgt {:.1}ms (> 40ms).",
+                        opts.clip_id, drift_ms
+                    ));
+                }
+            }
             on_progress(100, 0, &format!("{speed_factor:.1}x"));
             return Ok(output_file);
         }

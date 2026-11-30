@@ -1417,7 +1417,7 @@
                 <div class="flex items-center gap-3">
                     <h1 class="text-xl font-bold tracking-tight text-zinc-100 flex items-center gap-2.5">
                         <span>CLIP-FARMING</span><span class="text-xs font-mono font-medium px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700">STUDIO</span>
-                        <span class="text-2xs font-mono text-slate-400 bg-slate-900 border border-slate-800 px-2 py-0.5 rounded font-semibold tracking-wider">v0.1.4</span>
+                        <span class="text-2xs font-mono text-slate-400 bg-slate-900 border border-slate-800 px-2 py-0.5 rounded font-semibold tracking-wider">v0.1.5</span>
                     </h1>
                     <button id="update-badge" style="display: none;" onclick="openUpdateModal()" class="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-bold bg-amber-500/20 text-amber-400 border border-amber-500/40 hover:bg-amber-500/30 transition shadow-sm animate-pulse cursor-pointer">
                         <span>Update <span id="update-badge-v"></span> verfügbar</span>
@@ -2332,7 +2332,7 @@
                             <span>Neues Update verfügbar!</span>
                             <span id="modal-update-ver" class="text-xs font-mono bg-amber-500/20 text-amber-400 border border-amber-500/40 px-2 py-0.5 rounded font-bold">v0.1.x</span>
                         </h3>
-                        <p class="text-xs text-slate-400 mt-0.5">Aktuelle Version: <span class="font-mono text-slate-300">v0.1.4</span></p>
+                        <p class="text-xs text-slate-400 mt-0.5">Aktuelle Version: <span class="font-mono text-slate-300">v0.1.5</span></p>
                     </div>
                 </div>
                 <button onclick="closeUpdateModal()" class="text-slate-400 hover:text-white text-2xl font-bold px-2 py-0.5 rounded hover:bg-slate-800 transition">&times;</button>
@@ -2639,6 +2639,9 @@
                                     <option value="badge_gradient">🔥 Neon Amber (Viraler Verlauf)</option>
                                     <option value="badge_red">🚨 Red Alert (Signalrot/Weiß)</option>
                                     <option value="clean_text">✨ Clean Text (Kontur ohne Kasten)</option>
+                                    <option value="title_comic">💥 Comic 3D (Gelb + 3D-Schatten)</option>
+                                    <option value="title_arena">⚡ Arena Skew (Schräges E-Sport Banner)</option>
+                                    <option value="title_neon_punch">🟣 Neon Punchline (Lime-Balken unten)</option>
                                     <option value="none">🚫 Kein Banner (Ausgeblendet)</option>
                                 </select>
                             </div>
@@ -2753,6 +2756,45 @@
                         <svg class="w-3.5 h-3.5 inline-block -mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/></svg> Zuschnitt speichern & Jetzt Rendern
                     </button>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Plattform Post-Text & Hashtags -->
+    <div id="post-copy-modal" class="fixed inset-0 bg-slate-950/85 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
+        <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-slate-800 bg-slate-950/60">
+                <div>
+                    <h3 class="text-sm font-bold text-white">Upload-Texte & Hashtags</h3>
+                    <p id="post-copy-subtitle" class="text-[11px] text-slate-400">Optimiert für TikTok, YouTube Shorts & Instagram Reels</p>
+                </div>
+                <button type="button" onclick="closePostCopyModal()" class="text-slate-400 hover:text-white text-lg px-2">&times;</button>
+            </div>
+            <div class="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+                <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3.5 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold text-pink-400">TikTok (max. 100 Titel / 3–5 Tags)</span>
+                        <button type="button" onclick="copyPlatformPostText('tiktok')" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-[11px] rounded transition">Kopieren</button>
+                    </div>
+                    <textarea id="post-copy-tiktok" rows="3" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-200 font-mono focus:outline-none"></textarea>
+                </div>
+                <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3.5 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold text-red-400">YouTube Shorts (Titel + Beschreibung + Tags)</span>
+                        <button type="button" onclick="copyPlatformPostText('youtube_shorts')" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-[11px] rounded transition">Kopieren</button>
+                    </div>
+                    <textarea id="post-copy-youtube_shorts" rows="4" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-200 font-mono focus:outline-none"></textarea>
+                </div>
+                <div class="bg-slate-950/80 border border-slate-800 rounded-lg p-3.5 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold text-purple-400">Instagram Reels (Hook + 5–8 Tags)</span>
+                        <button type="button" onclick="copyPlatformPostText('instagram_reels')" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-[11px] rounded transition">Kopieren</button>
+                    </div>
+                    <textarea id="post-copy-instagram_reels" rows="3" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-200 font-mono focus:outline-none"></textarea>
+                </div>
+            </div>
+            <div class="px-5 py-3 border-t border-slate-800 bg-slate-950/60 flex justify-end">
+                <button type="button" onclick="closePostCopyModal()" class="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs rounded transition">Schließen</button>
             </div>
         </div>
     </div>

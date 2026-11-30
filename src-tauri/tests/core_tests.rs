@@ -475,3 +475,111 @@ async fn test_cancel_endpoints_and_status() {
     assert_eq!(st_after.status, "idle");
     clear_global_cancel();
 }
+
+#[test]
+fn test_monotonic_word_timing_filler_filter_and_clause_chunking() {
+    use clip_farming_lib::subtitles::{chunk_words_naturally, enforce_monotonic_words, WordSegment};
+    use clip_farming_lib::whisper::is_filler_word;
+
+    assert!(is_filler_word("ähm"));
+    assert!(is_filler_word("Uh,"));
+    assert!(!is_filler_word("um"));
+    assert!(!is_filler_word("er"));
+    assert!(!is_filler_word("umgehen"));
+
+    let mut words = vec![
+        WordSegment { word: "Hallo".into(), start: 1.0, end: 1.5, probability: 1.0 },
+        WordSegment { word: "Welt!".into(), start: 1.42, end: 1.43, probability: 1.0 },
+        WordSegment { word: "Das".into(), start: 1.40, end: 1.70, probability: 1.0 },
+        WordSegment { word: "ist".into(), start: 1.70, end: 1.90, probability: 1.0 },
+        WordSegment { word: "der".into(), start: 1.90, end: 2.05, probability: 1.0 },
+        WordSegment { word: "Wahnsinn".into(), start: 2.06, end: 2.50, probability: 1.0 },
+    ];
+    enforce_monotonic_words(&mut words);
+    for pair in words.windows(2) {
+        assert!(pair[0].end <= pair[1].start + 1e-6);
+        assert!(pair[0].end - pair[0].start >= 0.059);
+    }
+
+    let chunks = chunk_words_naturally(&words, 3);
+    assert_eq!(chunks[0].len(), 2);
+    assert_eq!(chunks[0][1].word, "Welt!");
+    // "Das ist" stops before trailing function word "der", keeping "der Wahnsinn" together
+    assert_eq!(chunks[1].len(), 2);
+    assert_eq!(chunks[2].len(), 2);
+    assert_eq!(chunks[2][0].word, "der");
+    assert_eq!(chunks[2][1].word, "Wahnsinn");
+}
+
+#[test]
+fn test_burned_captions_mask_heuristic() {
+    use clip_farming_lib::burned_subtitles::{
+        decide_burned_captions, extract_text_mask, BAND_HEIGHT, BAND_WIDTH,
+    };
+
+    let make_band = |x_start: usize| {
+        let mut px = vec![120u8; BAND_WIDTH * BAND_HEIGHT];
+        for y in 40..54 {
+            let row = y * BAND_WIDTH;
+            for offset in 0..100 {
+                // Simuliere Buchstaben-Striche mit dunkler Kontur dazwischen
+                px[row + x_start + offset] = if offset % 4 < 2 { 245 } else { 20 };
+            }
+        }
+        extract_text_mask(&px, BAND_WIDTH, BAND_HEIGHT)
+    };
+
+    // Changing caption locations across frames -> true
+    let moving = vec![
+        make_band(90),
+        make_band(180),
+        make_band(100),
+        make_band(200),
+        make_band(120),
+    ];
+    assert!(decide_burned_captions(&moving, BAND_WIDTH, BAND_HEIGHT));
+
+    // Identical static overlay across frames -> false
+    let static_hud = vec![make_band(150); 5];
+    assert!(!decide_burned_captions(&static_hud, BAND_WIDTH, BAND_HEIGHT));
+}
+
+#[test]
+fn test_title_art_v2_banners() {
+    use clip_farming_lib::sticker::create_styled_banner;
+    let tmp = std::env::temp_dir().join(format!("cf_title_art_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    for style in ["title_comic", "title_arena", "title_neon_punch"] {
+        let out = tmp.join(format!("{style}.png"));
+        let res = create_styled_banner("WAS PASSIERT HIER BITTE?!", &out, style, "normal");
+        assert!(res.is_ok(), "Banner {style} failed: {:?}", res.err());
+        assert!(out.exists());
+        assert!(fs::metadata(&out).unwrap().len() > 200);
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_post_copy_and_av_sync_qa() {
+    use clip_farming_lib::layout::is_av_sync_ok;
+    use clip_farming_lib::post_copy::build_clip_post_copy;
+
+    assert!(is_av_sync_ok(0.0));
+    assert!(is_av_sync_ok(-35.5));
+    assert!(!is_av_sync_ok(45.0));
+    assert!(!is_av_sync_ok(f64::NAN));
+
+    let bundle = build_clip_post_copy(
+        "Trymacs",
+        "Kompletter Ausraster im Turnier!",
+        "DIESER MOMENT",
+        "Ich habe noch nie so einen krassen Clutch im Finale gesehen!",
+    );
+    assert!(bundle.tiktok.hashtags.len() >= 3 && bundle.tiktok.hashtags.len() <= 5);
+    assert!(bundle.youtube_shorts.title.contains("Trymacs"));
+    assert!(bundle.instagram_reels.hashtags.len() >= 5);
+    assert!(bundle.tiktok.full_text.contains("#Trymacs"));
+}
