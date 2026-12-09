@@ -18,8 +18,8 @@ use crate::pipeline::{process_all_pending, process_single_clip, run_twitch_harve
 use crate::post_copy::build_clip_post_copy;
 use crate::state::{cancel_active_render, cancel_all_active_tasks, status_manager};
 use crate::twitch::{
-    download_clip_file, harvest_channel, normalize_gql_time_filter, query_twitch_clips,
-    refresh_streamer_avatars, save_harvested_clip, DiscoveredClip,
+    download_clip_file, harvest_channel, normalize_gql_time_filter, normalize_twitch_login,
+    query_twitch_clips, refresh_streamer_avatars, save_harvested_clip, DiscoveredClip,
 };
 use crate::updater::{check_for_update, download_and_launch_update};
 
@@ -292,6 +292,48 @@ async fn handle_clip_export(cid: &str, is_raw: bool, is_quick: bool) -> Result<S
     }).to_string())
 }
 
+fn parse_request_payload(body: Option<&str>) -> Value {
+    let raw = match body.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => return Value::Null,
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        return v;
+    }
+    if raw.contains('=') {
+        let mut map = serde_json::Map::new();
+        for pair in raw.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = url_decode_simple(k).trim().to_string();
+                let val = url_decode_simple(v).trim().to_string();
+                if !key.is_empty() {
+                    map.insert(key, Value::String(val));
+                }
+            }
+        }
+        if !map.is_empty() {
+            return Value::Object(map);
+        }
+    }
+    Value::Null
+}
+
+fn json_i64(payload: &Value, keys: &[&str]) -> Option<i64> {
+    for &key in keys {
+        if let Some(val) = payload.get(key) {
+            if let Some(n) = val.as_i64() {
+                return Some(n);
+            }
+            if let Some(s) = val.as_str() {
+                if let Ok(n) = s.trim().parse::<i64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 100% Rust In-Process API-Dispatcher für alle Studio-UI Endpunkte (kein Flask/Port 5000).
 #[tauri::command]
 pub async fn api_proxy(
@@ -306,10 +348,7 @@ pub async fn api_proxy(
         .unwrap_or(&endpoint)
         .trim_end_matches('/');
     let req_method = method.unwrap_or_else(|| "GET".to_string()).to_uppercase();
-    let payload: Value = body
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
+    let payload = parse_request_payload(body.as_deref());
 
     // 1. Dashboard & Status & Version
     if clean_path == "/api/dashboard" {
@@ -548,20 +587,16 @@ pub async fn api_proxy(
 
     // 5. Streamers CRUD & Layout
     if clean_path == "/api/streamers/add" && req_method == "POST" {
-        let name = payload
+        let raw_name = payload
             .get("name")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let min_views = payload
-            .get("min_clip_views")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(100);
-        let max_clips = payload
-            .get("max_clips")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(3);
+            .unwrap_or("");
+        let name = normalize_twitch_login(raw_name);
+        if name.is_empty() {
+            return Ok(json!({ "success": false, "ok": false, "error": "Bitte einen gültigen Twitch-Kanalnamen eingeben." }).to_string());
+        }
+        let min_views = json_i64(&payload, &["min_clip_views", "min_views"]).unwrap_or(30);
+        let max_clips = json_i64(&payload, &["max_clips_per_run", "max_clips"]).unwrap_or(2);
         let layout = payload
             .get("layout")
             .and_then(|v| v.as_str())
@@ -579,8 +614,8 @@ pub async fn api_proxy(
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let min_views = payload.get("min_clip_views").and_then(|v| v.as_i64());
-        let max_clips = payload.get("max_clips").and_then(|v| v.as_i64());
+        let min_views = json_i64(&payload, &["min_clip_views", "min_views"]);
+        let max_clips = json_i64(&payload, &["max_clips_per_run", "max_clips"]);
         let layout = payload.get("layout").and_then(|v| v.as_str());
         let enabled = payload.get("enabled").and_then(|v| v.as_bool());
         let custom_crops = payload.get("custom_crops").cloned();
@@ -588,10 +623,7 @@ pub async fn api_proxy(
         return Ok(json!({ "success": ok, "ok": ok }).to_string());
     }
     if clean_path == "/api/streamers/update-all-views" && req_method == "POST" {
-        let min_views = payload
-            .get("min_clip_views")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(100);
+        let min_views = json_i64(&payload, &["min_clip_views", "min_views"]).unwrap_or(30);
         let count = update_all_streamers_min_views(min_views)?;
         return Ok(json!({ "success": true, "ok": true, "updated": count }).to_string());
     }
@@ -613,8 +645,8 @@ pub async fn api_proxy(
                     .find(|s| s.name.eq_ignore_ascii_case(&sname));
                 return Ok(serde_json::to_string(&found).unwrap_or_else(|_| "null".to_string()));
             } else {
-                let min_views = payload.get("min_clip_views").and_then(|v| v.as_i64());
-                let max_clips = payload.get("max_clips").and_then(|v| v.as_i64());
+                let min_views = json_i64(&payload, &["min_clip_views", "min_views"]);
+                let max_clips = json_i64(&payload, &["max_clips_per_run", "max_clips"]);
                 let layout = payload.get("layout").and_then(|v| v.as_str());
                 let enabled = payload.get("enabled").and_then(|v| v.as_bool());
                 let custom_crops = payload.get("custom_crops").cloned();
@@ -816,11 +848,17 @@ pub async fn api_proxy(
                 }
             }
         }
+        let streamer = normalize_twitch_login(&streamer);
         if streamer.is_empty() {
-            return Ok(json!({ "success": false, "error": "Kein Streamer-Name angegeben." }).to_string());
+            return Ok(json!({ "success": false, "error": "Kein gültiger Streamer-Name angegeben." }).to_string());
         }
         let tf = normalize_gql_time_filter(&timeframe);
-        let clips = query_twitch_clips(&streamer, limit, tf).await?;
+        let clips = match query_twitch_clips(&streamer, limit, tf).await {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(json!({ "success": false, "error": e }).to_string());
+            }
+        };
         let conn = open_connection()?;
         let enriched: Vec<Value> = clips
             .into_iter()

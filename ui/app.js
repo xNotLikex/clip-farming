@@ -1549,17 +1549,29 @@ async function removeStreamer(name) {
 async function addStreamerFromForm(form) {
     const fd = new FormData(form);
     const name = (fd.get('name') || '').trim();
-    const min_views = parseInt(fd.get('min_views') || '30', 10);
-    const max_clips = parseInt(fd.get('max_clips') || '2', 10);
+    const min_views = parseInt(fd.get('min_views') || '30', 10) || 30;
+    const max_clips = parseInt(fd.get('max_clips') || '2', 10) || 2;
     if (!name) return;
     try {
-        await apiFetch('/api/streamers/add', {
+        const res = await apiFetch('/api/streamers/add', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ name, min_views: String(min_views), max_clips: String(max_clips) }).toString()
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name,
+                min_clip_views: min_views,
+                max_clips_per_run: max_clips
+            })
         });
+        const data = await res.json().catch(() => null);
+        if (data && data.success === false) {
+            alert(data.error || 'Streamer konnte nicht hinzugefügt werden.');
+            return;
+        }
         form.reset();
         await refreshDashboard();
+        if (window.showToast) {
+            showToast(`Streamer "${name}" (Min. ${min_views} Views) hinzugefügt.`, 'success');
+        }
     } catch (e) {
         alert('Fehler beim Hinzufügen: ' + e);
     }

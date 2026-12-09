@@ -349,7 +349,7 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 }
 
 pub fn add_streamer(name: &str, min_views: i64, max_clips: i64, layout: &str) -> Result<bool, String> {
-    let clean = name.trim().to_lowercase();
+    let clean = crate::twitch::normalize_twitch_login(name);
     if clean.is_empty() {
         return Ok(false);
     }

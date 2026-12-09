@@ -583,3 +583,29 @@ fn test_post_copy_and_av_sync_qa() {
     assert!(bundle.instagram_reels.hashtags.len() >= 5);
     assert!(bundle.tiktok.full_text.contains("#Trymacs"));
 }
+
+#[test]
+fn test_twitch_login_normalization() {
+    assert_eq!(
+        twitch::normalize_twitch_login("https://www.twitch.tv/HafenBande/"),
+        "hafenbande"
+    );
+    assert_eq!(twitch::normalize_twitch_login(" @Trymacs "), "trymacs");
+}
+
+#[tokio::test]
+#[ignore = "Live Twitch GQL network test"]
+async fn test_live_twitch_trymacs_and_hafenbande() {
+    let trymacs = twitch::query_twitch_clips("trymacs", 5, "ALL_TIME").await;
+    assert!(trymacs.is_ok(), "trymacs failed: {:?}", trymacs.err());
+    let trymacs_clips = trymacs.unwrap();
+    assert!(!trymacs_clips.is_empty(), "trymacs returned 0 clips");
+
+    let hafen = twitch::query_twitch_clips("hafenbande", 10, "ALL_TIME").await;
+    assert!(hafen.is_ok(), "hafenbande failed: {:?}", hafen.err());
+    let hafen_clips = hafen.unwrap();
+    assert!(hafen_clips.iter().any(|c| c.view_count >= 5), "hafenbande had no clips >= 5 views");
+
+    let mp4 = twitch::get_direct_mp4_url(&hafen_clips[0].clip_id).await;
+    assert!(mp4.is_some(), "MP4 URL missing for {}", hafen_clips[0].clip_id);
+}
