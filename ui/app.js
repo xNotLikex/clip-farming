@@ -708,7 +708,11 @@ function renderStudio(clips, streamerCounts, forceRender = false) {
     const emptyState = document.getElementById('studio-empty-state');
     const pillsContainer = document.getElementById('streamer-pills-container');
 
-    // Nutzer tippt gerade in einer Studio-Karte -> bei aktivem Formularfokus nicht global eingreifen
+    // Nutzer tippt gerade in einer Studio-Karte oder hat den Clip Editor geöffnet -> kein Hintergrund-Rebuild
+    const activeCropModal = document.getElementById('crop-modal');
+    if (!forceRender && activeCropModal && !activeCropModal.classList.contains('hidden')) {
+        return;
+    }
     if (!forceRender && grid && document.activeElement && grid.contains(document.activeElement)) {
         const tag = document.activeElement.tagName;
         if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') {
@@ -2304,7 +2308,7 @@ async function downloadRawVideo(clipId, btn, evt) {
             if (modal) {
                 modal.classList.remove('hidden');
                 modal.classList.add('flex');
-                modal.style.display = 'flex';
+                modal.style.setProperty('display', 'flex', 'important');
             }
 
             // Sync visual boxes immediately so they are never at (0, 0)
@@ -2490,7 +2494,7 @@ async function downloadRawVideo(clipId, btn, evt) {
             if (modal) {
                 modal.classList.add('hidden');
                 modal.classList.remove('flex');
-                modal.style.display = 'none';
+                modal.style.setProperty('display', 'none', 'important');
             }
         }
 
