@@ -593,6 +593,19 @@ fn test_twitch_login_normalization() {
     assert_eq!(twitch::normalize_twitch_login(" @Trymacs "), "trymacs");
 }
 
+#[test]
+fn test_whisper_progress_parsing() {
+    assert_eq!(
+        whisper::parse_whisper_progress_pct("whisper_print_progress_callback: progress =  45%"),
+        Some(45)
+    );
+    assert_eq!(
+        whisper::parse_whisper_progress_pct("whisper_print_progress_callback: progress = 100%"),
+        Some(100)
+    );
+    assert_eq!(whisper::parse_whisper_progress_pct("unrelated line"), None);
+}
+
 #[tokio::test]
 #[ignore = "Live Twitch GQL network test"]
 async fn test_live_twitch_trymacs_and_hafenbande() {

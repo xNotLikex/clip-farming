@@ -13,7 +13,7 @@ use crate::subtitles::{
     align_words_with_edited_text, generate_ass_with_options, SubtitleOptions, TranscriptSegment,
 };
 use crate::twitch::{harvest_channel, refresh_streamer_avatars};
-use crate::whisper::transcribe_video;
+use crate::whisper::transcribe_video_with_id;
 
 /// Startet den Twitch-Harvester für alle aktiven Streamer.
 pub async fn run_twitch_harvest(app: Option<AppHandle>) -> Result<usize, String> {
@@ -205,7 +205,7 @@ pub async fn process_single_clip_inner(
             .unwrap_or_default();
 
         if segments.is_empty() {
-            match transcribe_video(&raw_path).await {
+            match transcribe_video_with_id(&raw_path, Some(clip_id)).await {
                 Ok(segs) => {
                     segments = segs;
                     if let Some(obj) = meta_val.as_object_mut() {
@@ -227,6 +227,11 @@ pub async fn process_single_clip_inner(
                 }
                 Err(e) => {
                     mgr.log(&format!("[!] Whisper Warnung für {clip_id}: {e}"));
+                    if crate::state::is_global_cancel_requested() || e.contains("abgebrochen") {
+                        let _ = update_clip_status(clip_id, "ready");
+                        mgr.set_task("idle", "Verarbeitung durch Benutzer abgebrochen.", "", "");
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -325,8 +330,9 @@ pub async fn process_single_clip_inner(
     let clip_id_owned = clip_id.to_string();
     let render_res = tokio::task::spawn_blocking(move || {
         render_short(&opts, |pct, eta, speed| {
+            let scaled_pct = 35 + ((pct as i32 * 65) / 100);
             status_manager().set_progress(
-                pct as i32,
+                scaled_pct.clamp(35, 100),
                 eta as i64,
                 speed,
                 None,
@@ -345,8 +351,13 @@ pub async fn process_single_clip_inner(
             Ok(out_path)
         }
         Err(e) => {
-            let _ = update_clip_error(clip_id, &e);
-            mgr.set_task("error", &format!("Fehler bei {clip_id}: {e}"), "", "");
+            if e.contains("abgebrochen") {
+                let _ = update_clip_status(clip_id, "ready");
+                mgr.set_task("idle", "Rendering durch Benutzer abgebrochen.", "", "");
+            } else {
+                let _ = update_clip_error(clip_id, &e);
+                mgr.set_task("error", &format!("Fehler bei {clip_id}: {e}"), "", "");
+            }
             Err(e)
         }
     }

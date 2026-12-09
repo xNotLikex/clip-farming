@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -14,7 +14,8 @@ use crate::config::{
 };
 use crate::gpu::{build_runtime_fallback_chain, select_best_encoder};
 use crate::state::{
-    clear_active_render, consume_render_cancelled, is_render_cancelled, register_active_render,
+    clear_active_render, consume_render_cancelled, is_global_cancel_requested, is_render_cancelled,
+    register_active_render, status_manager,
 };
 use crate::sticker::create_styled_banner;
 
@@ -650,6 +651,10 @@ where
         };
 
         on_progress(5, (total_duration / speed_factor) as u64, &profile.name);
+        status_manager().log(&format!(
+            "[Render] Starte FFmpeg mit {} ({})...",
+            profile.name, profile.codec
+        ));
 
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(["-y", "-progress", "pipe:1", "-nostats"]);
@@ -688,44 +693,108 @@ where
             })
         });
 
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if is_render_cancelled(&opts.clip_id) {
-                    let _ = child.kill();
-                    break;
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
                 }
-                let trimmed = line.trim();
-                if let Some(us_str) = trimmed.strip_prefix("out_time_us=") {
-                    if let Ok(us) = us_str.parse::<u64>() {
-                        let current_sec = us as f64 / 1_000_000.0;
-                        let pct = ((current_sec / total_duration) * 100.0).clamp(5.0, 99.0) as u8;
-                        let rem = (total_duration - current_sec).max(0.0);
-                        let eta = (rem / speed_factor.max(0.5)).max(0.0) as u64;
-                        on_progress(pct, eta, &format!("{speed_factor:.1}x"));
-                    }
-                } else if let Some(spd_str) = trimmed.strip_prefix("speed=") {
-                    let clean = spd_str.replace('x', "");
-                    if let Ok(spd) = clean.trim().parse::<f64>() {
-                        if spd > 0.01 {
-                            speed_factor = spd;
+            })
+        });
+
+        let started_at = Instant::now();
+        let mut last_progress_at = Instant::now();
+        let mut got_first_frame = false;
+        let mut logged_font_hint = false;
+        let mut stalled = false;
+
+        loop {
+            if is_render_cancelled(&opts.clip_id) || is_global_cancel_requested() {
+                let _ = child.kill();
+                break;
+            }
+
+            match rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if let Some(us_str) = trimmed.strip_prefix("out_time_us=") {
+                        if let Ok(us) = us_str.parse::<u64>() {
+                            last_progress_at = Instant::now();
+                            if us > 0 {
+                                got_first_frame = true;
+                            }
+                            let current_sec = us as f64 / 1_000_000.0;
+                            let pct = ((current_sec / total_duration) * 100.0).clamp(5.0, 99.0) as u8;
+                            let rem = (total_duration - current_sec).max(0.0);
+                            let eta = (rem / speed_factor.max(0.5)).max(0.0) as u64;
+                            on_progress(pct, eta, &format!("{speed_factor:.1}x"));
                         }
+                    } else if let Some(spd_str) = trimmed.strip_prefix("speed=") {
+                        let clean = spd_str.replace('x', "");
+                        if let Ok(spd) = clean.trim().parse::<f64>() {
+                            if spd > 0.01 {
+                                speed_factor = spd;
+                            }
+                        }
+                    } else if trimmed == "progress=end" {
+                        last_progress_at = Instant::now();
+                        on_progress(100, 0, &format!("{speed_factor:.1}x"));
                     }
-                } else if trimmed == "progress=end" {
-                    on_progress(100, 0, &format!("{speed_factor:.1}x"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let stall_limit = if got_first_frame {
+                        Duration::from_secs(45)
+                    } else {
+                        Duration::from_secs(75)
+                    };
+                    if !got_first_frame && !logged_font_hint && started_at.elapsed() >= Duration::from_secs(12) {
+                        logged_font_hint = true;
+                        status_manager().log(
+                            "[Render] FFmpeg initialisiert Font-Cache / Hardware-Encoder (kann beim ersten Start einen Moment dauern)...",
+                        );
+                    }
+                    if last_progress_at.elapsed() >= stall_limit {
+                        stalled = true;
+                        status_manager().log(&format!(
+                            "[!] Encoder {} ({}) reagierte {}s nicht -> wechsle zum Fallback-Encoder.",
+                            profile.name,
+                            profile.codec,
+                            stall_limit.as_secs()
+                        ));
+                        let _ = child.kill();
+                        break;
+                    }
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
                 }
             }
         }
 
         let status = child.wait();
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
         let stderr_out = stderr_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
 
         clear_active_render(&opts.clip_id);
-        if consume_render_cancelled(&opts.clip_id) {
+        if consume_render_cancelled(&opts.clip_id) || is_global_cancel_requested() {
             cleanup_temp_files(&temp_output_file, sticker_png.as_deref());
             return Err("Rendering durch Benutzer abgebrochen".to_string());
+        }
+
+        if stalled {
+            let _ = std::fs::remove_file(&temp_output_file);
+            last_err = format!("Encoder {} reagierte nicht (Timeout)", profile.name);
+            continue;
         }
 
         let ok_status = status.map(|s| s.success()).unwrap_or(false);

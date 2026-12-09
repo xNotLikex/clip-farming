@@ -1,18 +1,23 @@
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 use crate::config::{get_models_dir, load_config, resolve_binary};
+use crate::state::{
+    clear_active_render, consume_render_cancelled, is_global_cancel_requested, is_render_cancelled,
+    register_active_render, status_manager,
+};
 use crate::subtitles::{enforce_monotonic_words, TranscriptSegment, WordSegment};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Lädt bei Bedarf das GGML-Modell für whisper.cpp herunter und gibt den lokalen Pfad zurück.
+/// Lädt bei Bedarf das GGML-Modell für whisper.cpp herunter (mit Live-Fortschritt & Timeout-Schutz).
 pub async fn ensure_whisper_model(model_name: &str) -> Result<PathBuf, String> {
     let clean_name = match model_name.trim().to_lowercase().as_str() {
         "tiny" => "tiny",
@@ -38,9 +43,15 @@ pub async fn ensure_whisper_model(model_name: &str) -> Result<PathBuf, String> {
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{clean_name}.bin"
     );
     let tmp_path = models_dir.join(format!("ggml-{clean_name}.bin.tmp"));
+    let mgr = status_manager();
+    mgr.log(&format!(
+        "[Whisper] Lade KI-Sprachmodell ggml-{clean_name}.bin (einmalig)..."
+    ));
+    mgr.set_progress(11, 0, "Modell-Download", Some("processing"), None);
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(900))
         .build()
         .map_err(|e| format!("HTTP-Client Fehler: {e}"))?;
 
@@ -58,17 +69,83 @@ pub async fn ensure_whisper_model(model_name: &str) -> Result<PathBuf, String> {
         ));
     }
 
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let mut downloaded: u64 = 0;
+    let mut last_ui_update = Instant::now();
+    let started_at = Instant::now();
+
     let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    loop {
+        if is_global_cancel_requested() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Whisper-Modell Download abgebrochen.".to_string());
+        }
+
+        let chunk_res = tokio::time::timeout(Duration::from_secs(30), resp.chunk()).await;
+        let chunk = match chunk_res {
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Whisper-Modell Stream-Fehler: {e}"));
+            }
+            Err(_) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err("Whisper-Modell Download Zeitüberschreitung (30s keine Daten).".to_string());
+            }
+        };
+
         file.write_all(&chunk).map_err(|e| e.to_string())?;
+        downloaded += chunk.len() as u64;
+
+        if last_ui_update.elapsed() >= Duration::from_millis(750) {
+            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+            let elapsed_s = started_at.elapsed().as_secs_f64().max(0.2);
+            let speed_mb_s = mb_done / elapsed_s;
+            if total_bytes > 0 {
+                let mb_total = total_bytes as f64 / (1024.0 * 1024.0);
+                let dl_pct = ((downloaded as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+                let ui_pct = 11 + ((dl_pct * 0.14) as i32);
+                let rem_mb = (mb_total - mb_done).max(0.0);
+                let eta = if speed_mb_s > 0.05 {
+                    (rem_mb / speed_mb_s) as i64
+                } else {
+                    0
+                };
+                mgr.set_progress(
+                    ui_pct,
+                    eta,
+                    &format!("{mb_done:.0}/{mb_total:.0} MB"),
+                    None,
+                    None,
+                );
+            } else {
+                mgr.set_progress(14, 0, &format!("{mb_done:.0} MB"), None, None);
+            }
+            last_ui_update = Instant::now();
+        }
     }
     file.flush().map_err(|e| e.to_string())?;
     drop(file);
+
+    if downloaded < 10_000_000 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Whisper-Modell Download unvollständig ({downloaded} Bytes)."
+        ));
+    }
 
     if model_path.exists() {
         let _ = std::fs::remove_file(&model_path);
     }
     std::fs::rename(&tmp_path, &model_path).map_err(|e| e.to_string())?;
+    mgr.log(&format!(
+        "[Whisper] Modell ggml-{clean_name}.bin bereit ({:.0} MB).",
+        downloaded as f64 / (1024.0 * 1024.0)
+    ));
     Ok(model_path)
 }
 
@@ -290,8 +367,20 @@ pub fn parse_whisper_json(json_str: &str) -> Result<Vec<TranscriptSegment>, Stri
     Ok(segments)
 }
 
-/// Transkribiert ein Video lokal über `whisper-cli.exe` mit Wort-Zeitstempeln.
-pub async fn transcribe_video(video_path: &Path) -> Result<Vec<TranscriptSegment>, String> {
+pub fn parse_whisper_progress_pct(line: &str) -> Option<i32> {
+    let idx = line.find("progress")?;
+    let rest = &line[idx..];
+    let eq_idx = rest.find('=')?;
+    let after_eq = rest[eq_idx + 1..].trim();
+    let num_str = after_eq.split('%').next()?.trim();
+    num_str.parse::<i32>().ok().map(|v| v.clamp(0, 100))
+}
+
+/// Transkribiert ein Video lokal über `whisper-cli.exe` mit Wort-Zeitstempeln und Live-Fortschritt.
+pub async fn transcribe_video_with_id(
+    video_path: &Path,
+    clip_id: Option<&str>,
+) -> Result<Vec<TranscriptSegment>, String> {
     if !video_path.exists() {
         return Err(format!(
             "Video für Transkription nicht gefunden: {}",
@@ -317,9 +406,17 @@ pub async fn transcribe_video(video_path: &Path) -> Result<Vec<TranscriptSegment
 
     let model_path = ensure_whisper_model(&model_name).await?;
     let whisper_bin = resolve_binary("whisper-cli");
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
 
+    let cancel_key = clip_id.unwrap_or("__whisper__").to_string();
+    let clip_id_owned = clip_id.map(str::to_string);
     let video_path_owned = video_path.to_path_buf();
+    let model_name_log = model_name.clone();
+
     tokio::task::spawn_blocking(move || {
+        let mgr = status_manager();
         let stem = video_path_owned
             .file_stem()
             .and_then(|s| s.to_str())
@@ -329,14 +426,21 @@ pub async fn transcribe_video(video_path: &Path) -> Result<Vec<TranscriptSegment
         let out_prefix = work_dir.join(format!("temp_whisper_{stem}_out"));
         let json_path = PathBuf::from(format!("{}.json", out_prefix.display()));
 
+        mgr.set_progress(15, 12, "Audio", None, clip_id_owned.as_deref());
         extract_wav_16k(&video_path_owned, &wav_path)?;
+
+        mgr.log(&format!(
+            "[Whisper] Starte Transkription (Modell: {}, {} Threads, Sprache: {})...",
+            model_name_log, threads, language
+        ));
+        mgr.set_progress(18, 10, "Whisper", None, clip_id_owned.as_deref());
 
         let mut cmd = Command::new(&whisper_bin);
         cmd.arg("-m")
             .arg(&model_path)
             .arg("-f")
             .arg(&wav_path)
-            .args(["-l", &language, "-ojf", "-of"])
+            .args(["-l", &language, "-t", &threads.to_string(), "-pp", "-ojf", "-of"])
             .arg(&out_prefix)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -344,24 +448,131 @@ pub async fn transcribe_video(video_path: &Path) -> Result<Vec<TranscriptSegment
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let output = cmd
-            .output()
-            .map_err(|e| format!("whisper-cli Startfehler: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("whisper-cli Startfehler ({}): {e}", whisper_bin.display()))?;
 
+        register_active_render(&cancel_key, child.id());
+
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                let mut full_log = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim().to_string();
+                    if !trimmed.is_empty() {
+                        if full_log.len() < 4000 {
+                            full_log.push_str(&trimmed);
+                            full_log.push('\n');
+                        }
+                        let _ = tx.send(trimmed);
+                    }
+                    line.clear();
+                }
+                full_log
+            })
+        });
+
+        let started_at = Instant::now();
+        let mut last_activity = Instant::now();
+        let mut timed_out = false;
+        let mut cancelled = false;
+
+        loop {
+            if is_render_cancelled(&cancel_key) || is_global_cancel_requested() {
+                cancelled = true;
+                let _ = child.kill();
+                break;
+            }
+
+            match rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(line) => {
+                    last_activity = Instant::now();
+                    if let Some(wpct) = parse_whisper_progress_pct(&line) {
+                        let ui_pct = 18 + (wpct * 16 / 100);
+                        let elapsed = started_at.elapsed().as_secs_f64();
+                        let eta = if wpct >= 5 {
+                            ((elapsed * (100 - wpct) as f64) / wpct as f64) as i64
+                        } else {
+                            10
+                        };
+                        mgr.set_progress(
+                            ui_pct,
+                            eta,
+                            &format!("Whisper {wpct}%"),
+                            None,
+                            clip_id_owned.as_deref(),
+                        );
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_activity.elapsed() > Duration::from_secs(90)
+                        || started_at.elapsed() > Duration::from_secs(240)
+                    {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break;
+                    }
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+
+        let status = child.wait();
+        clear_active_render(&cancel_key);
+        let _ = consume_render_cancelled(&cancel_key);
+        let stderr_log = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         let _ = std::fs::remove_file(&wav_path);
 
-        if !output.status.success() {
+        if cancelled {
             let _ = std::fs::remove_file(&json_path);
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("whisper-cli Fehler: {}", err.trim()));
+            return Err("Transkription durch Benutzer abgebrochen.".to_string());
+        }
+        if timed_out {
+            let _ = std::fs::remove_file(&json_path);
+            return Err("whisper-cli Zeitüberschreitung (keine Reaktion innerhalb 90s).".to_string());
+        }
+
+        let exit_ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
+        if !exit_ok {
+            let _ = std::fs::remove_file(&json_path);
+            let code_info = status
+                .ok()
+                .and_then(|s| s.code())
+                .map(|c| format!("Exit-Code {c}"))
+                .unwrap_or_else(|| "Unbekannter Exit-Code".to_string());
+            return Err(format!("whisper-cli Fehler ({code_info}): {}", stderr_log.trim()));
         }
 
         let json_raw = std::fs::read_to_string(&json_path)
             .map_err(|e| format!("Whisper JSON-Ausgabe fehlt: {e}"))?;
         let _ = std::fs::remove_file(&json_path);
 
-        parse_whisper_json(&json_raw)
+        let segs = parse_whisper_json(&json_raw)?;
+        mgr.log(&format!(
+            "[Whisper] Transkription abgeschlossen ({} Segmente).",
+            segs.len()
+        ));
+        mgr.set_progress(35, 0, "Whisper OK", None, clip_id_owned.as_deref());
+        Ok(segs)
     })
     .await
     .map_err(|e| format!("Whisper Task Fehler: {e}"))?
+}
+
+/// Transkribiert ein Video lokal über `whisper-cli.exe` mit Wort-Zeitstempeln.
+pub async fn transcribe_video(video_path: &Path) -> Result<Vec<TranscriptSegment>, String> {
+    transcribe_video_with_id(video_path, None).await
 }

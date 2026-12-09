@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -12,7 +14,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub const BAND_WIDTH: usize = 480;
 pub const BAND_HEIGHT: usize = 96;
-const SAMPLES: usize = 8;
+const SAMPLES: usize = 5;
 const BRIGHT_THRESHOLD: u8 = 200;
 const DARK_THRESHOLD: u8 = 80;
 const EDGE_REACH: usize = 2;
@@ -50,11 +52,39 @@ fn sample_bottom_band(video_path: &Path, at_secs: f64) -> Option<Vec<u8>> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output().ok()?;
-    if !output.status.success() || output.stdout.len() != BAND_WIDTH * BAND_HEIGHT {
-        return None;
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(BAND_WIDTH * BAND_HEIGHT);
+        let mut r = stdout;
+        let _ = r.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let buf = reader_handle.join().ok()?;
+                if st.success() && buf.len() == BAND_WIDTH * BAND_HEIGHT {
+                    return Some(buf);
+                }
+                return None;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
     }
-    Some(output.stdout)
 }
 
 /// Findet Pixel-Indizes heller Text-Glyphen, die auf derselben Zeile direkt neben einem dunklen Rand liegen.

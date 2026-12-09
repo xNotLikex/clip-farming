@@ -1,7 +1,41 @@
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use crate::config::resolve_binary;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct GpuInfo {
@@ -32,116 +66,123 @@ pub fn test_ffmpeg_encoder(codec: &str) -> bool {
         "-pix_fmt", "yuv420p",
         "-f", "null", "-",
     ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
 
-    match cmd.output() {
-        Ok(out) => out.status.success(),
-        Err(_) => false,
+    match run_command_with_timeout(cmd, Duration::from_secs(8)) {
+        Some(out) => out.status.success(),
+        None => false,
     }
 }
 
 pub fn detect_gpus() -> Vec<GpuInfo> {
-    let mut gpus = Vec::new();
+    static GPU_CACHE: OnceLock<Vec<GpuInfo>> = OnceLock::new();
+    GPU_CACHE
+        .get_or_init(|| {
+            let mut gpus = Vec::new();
 
-    #[cfg(target_os = "windows")]
-    {
-        let ps_cmd = "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM | ConvertTo-Json -Compress";
-        if let Ok(out) = Command::new("powershell").args(["-NoProfile", "-Command", ps_cmd]).output() {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
-                    let items = if let Some(arr) = val.as_array() {
-                        arr.clone()
-                    } else if val.is_object() {
-                        vec![val]
-                    } else {
-                        vec![]
-                    };
+            #[cfg(target_os = "windows")]
+            {
+                let ps_cmd = "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM | ConvertTo-Json -Compress";
+                let mut cmd = Command::new("powershell");
+                cmd.args(["-NoProfile", "-Command", ps_cmd]);
+                if let Some(out) = run_command_with_timeout(cmd, Duration::from_secs(8)) {
+                    if out.status.success() {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                            let items = if let Some(arr) = val.as_array() {
+                                arr.clone()
+                            } else if val.is_object() {
+                                vec![val]
+                            } else {
+                                vec![]
+                            };
 
-                    for item in items {
-                        let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("Unbekannte GPU").to_string();
-                        let ram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let ram_mb = ram_bytes / (1024 * 1024);
+                            for item in items {
+                                let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("Unbekannte GPU").to_string();
+                                let ram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let ram_mb = ram_bytes / (1024 * 1024);
 
-                        let name_lower = name.to_lowercase();
-                        let is_nvidia = name_lower.contains("nvidia") || name_lower.contains("geforce") || name_lower.contains("rtx") || name_lower.contains("gtx");
-                        let is_amd = name_lower.contains("amd") || name_lower.contains("radeon");
-                        let is_intel = name_lower.contains("intel") || name_lower.contains("arc") || name_lower.contains("iris") || name_lower.contains("uhd");
+                                let name_lower = name.to_lowercase();
+                                let is_nvidia = name_lower.contains("nvidia") || name_lower.contains("geforce") || name_lower.contains("rtx") || name_lower.contains("gtx");
+                                let is_amd = name_lower.contains("amd") || name_lower.contains("radeon");
+                                let is_intel = name_lower.contains("intel") || name_lower.contains("arc") || name_lower.contains("iris") || name_lower.contains("uhd");
 
-                        let is_onboard = (name_lower.contains("graphics") && !name_lower.contains("rx")) || ram_mb < 1500;
+                                let is_onboard = (name_lower.contains("graphics") && !name_lower.contains("rx")) || ram_mb < 1500;
 
-                        let vendor = if is_nvidia {
-                            "nvidia"
-                        } else if is_amd {
-                            "amd"
-                        } else if is_intel {
-                            "intel"
-                        } else {
-                            "other"
-                        };
+                                let vendor = if is_nvidia {
+                                    "nvidia"
+                                } else if is_amd {
+                                    "amd"
+                                } else if is_intel {
+                                    "intel"
+                                } else {
+                                    "other"
+                                };
 
-                        gpus.push(GpuInfo {
-                            name,
-                            vendor: vendor.to_string(),
-                            is_onboard,
-                            ram_mb,
-                        });
+                                gpus.push(GpuInfo {
+                                    name,
+                                    vendor: vendor.to_string(),
+                                    is_onboard,
+                                    ram_mb,
+                                });
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    gpus
+            gpus
+        })
+        .clone()
 }
 
 pub fn get_encoder_catalog() -> Vec<EncoderProfile> {
-    vec![
-        EncoderProfile {
-            id: "nvenc".to_string(),
-            name: "NVIDIA NVENC".to_string(),
-            codec: "h264_nvenc".to_string(),
-            description: "NVIDIA GeForce / RTX dedizierte GPU".to_string(),
-            ffmpeg_args: vec!["-c:v".to_string(), "h264_nvenc".to_string(), "-preset".to_string(), "p4".to_string(), "-cq".to_string(), "23".to_string()],
-            is_supported: test_ffmpeg_encoder("h264_nvenc"),
-        },
-        EncoderProfile {
-            id: "amf".to_string(),
-            name: "AMD AMF".to_string(),
-            codec: "h264_amf".to_string(),
-            description: "AMD Radeon dedizierte GPU & Onboard APU".to_string(),
-            ffmpeg_args: vec!["-c:v".to_string(), "h264_amf".to_string(), "-quality".to_string(), "speed".to_string(), "-b:v".to_string(), "6M".to_string()],
-            is_supported: test_ffmpeg_encoder("h264_amf"),
-        },
-        EncoderProfile {
-            id: "qsv".to_string(),
-            name: "Intel QuickSync".to_string(),
-            codec: "h264_qsv".to_string(),
-            description: "Intel Arc & Core iGPU QuickSync".to_string(),
-            ffmpeg_args: vec!["-c:v".to_string(), "h264_qsv".to_string(), "-preset".to_string(), "medium".to_string(), "-global_quality".to_string(), "23".to_string()],
-            is_supported: test_ffmpeg_encoder("h264_qsv"),
-        },
-        EncoderProfile {
-            id: "mf".to_string(),
-            name: "Windows Media Foundation".to_string(),
-            codec: "h264_mf".to_string(),
-            description: "Universelle Hardware-Beschleunigung (AMD Onboard, Intel & NVIDIA)".to_string(),
-            ffmpeg_args: vec!["-c:v".to_string(), "h264_mf".to_string(), "-b:v".to_string(), "6M".to_string()],
-            is_supported: test_ffmpeg_encoder("h264_mf"),
-        },
-        EncoderProfile {
-            id: "cpu".to_string(),
-            name: "CPU (x264)".to_string(),
-            codec: "libx264".to_string(),
-            description: "Multi-Core CPU Software-Encoding (Maximale Kompatibilität)".to_string(),
-            ffmpeg_args: vec!["-c:v".to_string(), "libx264".to_string(), "-preset".to_string(), "fast".to_string(), "-crf".to_string(), "22".to_string(), "-threads".to_string(), "0".to_string()],
-            is_supported: true,
-        },
-    ]
+    static CATALOG_CACHE: OnceLock<Vec<EncoderProfile>> = OnceLock::new();
+    CATALOG_CACHE
+        .get_or_init(|| {
+            vec![
+                EncoderProfile {
+                    id: "nvenc".to_string(),
+                    name: "NVIDIA NVENC".to_string(),
+                    codec: "h264_nvenc".to_string(),
+                    description: "NVIDIA GeForce / RTX dedizierte GPU".to_string(),
+                    ffmpeg_args: vec!["-c:v".to_string(), "h264_nvenc".to_string(), "-preset".to_string(), "p4".to_string(), "-cq".to_string(), "23".to_string()],
+                    is_supported: test_ffmpeg_encoder("h264_nvenc"),
+                },
+                EncoderProfile {
+                    id: "amf".to_string(),
+                    name: "AMD AMF".to_string(),
+                    codec: "h264_amf".to_string(),
+                    description: "AMD Radeon dedizierte GPU & Onboard APU".to_string(),
+                    ffmpeg_args: vec!["-c:v".to_string(), "h264_amf".to_string(), "-quality".to_string(), "speed".to_string(), "-b:v".to_string(), "6M".to_string()],
+                    is_supported: test_ffmpeg_encoder("h264_amf"),
+                },
+                EncoderProfile {
+                    id: "qsv".to_string(),
+                    name: "Intel QuickSync".to_string(),
+                    codec: "h264_qsv".to_string(),
+                    description: "Intel Arc & Core iGPU QuickSync".to_string(),
+                    ffmpeg_args: vec!["-c:v".to_string(), "h264_qsv".to_string(), "-preset".to_string(), "medium".to_string(), "-global_quality".to_string(), "23".to_string()],
+                    is_supported: test_ffmpeg_encoder("h264_qsv"),
+                },
+                EncoderProfile {
+                    id: "mf".to_string(),
+                    name: "Windows Media Foundation".to_string(),
+                    codec: "h264_mf".to_string(),
+                    description: "Universelle Hardware-Beschleunigung (AMD Onboard, Intel & NVIDIA)".to_string(),
+                    ffmpeg_args: vec!["-c:v".to_string(), "h264_mf".to_string(), "-b:v".to_string(), "6M".to_string()],
+                    is_supported: test_ffmpeg_encoder("h264_mf"),
+                },
+                EncoderProfile {
+                    id: "cpu".to_string(),
+                    name: "CPU (x264)".to_string(),
+                    codec: "libx264".to_string(),
+                    description: "Multi-Core CPU Software-Encoding (Maximale Kompatibilität)".to_string(),
+                    ffmpeg_args: vec!["-c:v".to_string(), "libx264".to_string(), "-preset".to_string(), "fast".to_string(), "-crf".to_string(), "22".to_string(), "-threads".to_string(), "0".to_string()],
+                    is_supported: true,
+                },
+            ]
+        })
+        .clone()
 }
 
 pub fn select_best_encoder(preferred: &str) -> EncoderProfile {
