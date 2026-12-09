@@ -177,6 +177,14 @@ pub async fn process_single_clip_inner(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
+            meta_val
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
             clip.ai_title
                 .as_deref()
                 .map(str::trim)
@@ -190,6 +198,20 @@ pub async fn process_single_clip_inner(
                     }
                 })
         });
+    let title_for_db = meta_val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            clip.ai_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| hook_text.clone());
 
     let layout_mode = meta_val
         .get("layout_mode")
@@ -346,7 +368,7 @@ pub async fn process_single_clip_inner(
     match render_res {
         Ok(out_path) => {
             let out_str = out_path.to_string_lossy().to_string();
-            let _ = update_clip_rendered(clip_id, &out_str, hook_text.as_deref());
+            let _ = update_clip_rendered(clip_id, &out_str, title_for_db.as_deref());
             mgr.set_task("idle", &format!("Short {clip_id} fertiggestellt."), "", "");
             Ok(out_path)
         }

@@ -308,8 +308,13 @@ pub fn fetch_dashboard_data() -> Result<DashboardData, String> {
         let mut is_manually_published = r.5;
         let clip_status = r.8;
 
-        let mut title = ai_title.unwrap_or_else(|| orig_title.clone());
-        let mut sticker_text = orig_title.clone();
+        let mut title = ai_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| orig_title.clone());
+        let mut sticker_text = String::new();
         let mut sub_position = "bottom".to_string();
         let mut layout_mode = "auto".to_string();
         let mut cam_filter = "none".to_string();
@@ -325,7 +330,11 @@ pub fn fetch_dashboard_data() -> Result<DashboardData, String> {
         if meta_file.exists() {
             if let Ok(meta_raw) = fs::read_to_string(&meta_file) {
                 if let Ok(v) = serde_json::from_str::<Value>(&meta_raw) {
-                    if let Some(st) = v.get("sticker_text").and_then(|s| s.as_str()) {
+                    if let Some(st) = v
+                        .get("sticker_text")
+                        .or_else(|| v.get("hook_text"))
+                        .and_then(|s| s.as_str())
+                    {
                         sticker_text = st.to_string();
                     }
                     if let Some(sp) = v.get("sub_position").and_then(|s| s.as_str()) {
@@ -379,6 +388,9 @@ pub fn fetch_dashboard_data() -> Result<DashboardData, String> {
             }
         }
 
+        if sticker_text.trim().is_empty() {
+            sticker_text = title.clone();
+        }
         if transcript.is_empty() {
             let txt_path = raw_dir.join(format!("{}_transcript.txt", clip_id));
             if txt_path.exists() {

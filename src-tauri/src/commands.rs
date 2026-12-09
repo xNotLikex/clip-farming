@@ -92,6 +92,23 @@ pub fn save_clip_crop(clip_id: String, payload: Value) -> Result<bool, String> {
     };
 
     if let Some(obj) = meta.as_object_mut() {
+        let prev_title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let prev_sticker = obj
+            .get("sticker_text")
+            .or_else(|| obj.get("hook_text"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_string);
+        let db_titles = get_clip_by_id(&clip_id)
+            .ok()
+            .flatten()
+            .map(|c| (c.ai_title, Some(c.original_title)));
+
         if let Some(crops_val) = payload.get("custom_crops") {
             if crops_val.is_object() && !crops_val.as_object().unwrap().is_empty() {
                 obj.insert("custom_crops".to_string(), crops_val.clone());
@@ -106,9 +123,11 @@ pub fn save_clip_crop(clip_id: String, payload: Value) -> Result<bool, String> {
             obj.insert("layout_mode".to_string(), Value::String(mode.to_string()));
         }
 
+        let has_explicit_sticker = payload.get("sticker_text").and_then(|s| s.as_str()).is_some();
         if let Some(st) = payload.get("sticker_text").and_then(|s| s.as_str()) {
-            obj.insert("sticker_text".to_string(), Value::String(st.to_string()));
-            obj.insert("hook_text".to_string(), Value::String(st.to_string()));
+            let trimmed_st = st.trim();
+            obj.insert("sticker_text".to_string(), Value::String(trimmed_st.to_string()));
+            obj.insert("hook_text".to_string(), Value::String(trimmed_st.to_string()));
         }
         if let Some(sp) = payload.get("sub_position").and_then(|s| s.as_str()) {
             obj.insert("sub_position".to_string(), Value::String(sp.to_string()));
@@ -146,12 +165,33 @@ pub fn save_clip_crop(clip_id: String, payload: Value) -> Result<bool, String> {
             obj.insert("sub_case".to_string(), Value::String(sc.to_string()));
         }
         if let Some(t) = payload.get("title").and_then(|s| s.as_str()) {
-            obj.insert("title".to_string(), Value::String(t.to_string()));
+            let trimmed_t = t.trim();
+            obj.insert("title".to_string(), Value::String(trimmed_t.to_string()));
             if let Ok(conn) = open_connection() {
                 let _ = conn.execute(
                     "UPDATE clips SET ai_title = ?1 WHERE clip_id = ?2",
-                    rusqlite::params![t, &clip_id],
+                    rusqlite::params![trimmed_t, &clip_id],
                 );
+            }
+            if !has_explicit_sticker && !trimmed_t.is_empty() {
+                let sticker_was_auto = match prev_sticker.as_deref() {
+                    None | Some("") => true,
+                    Some(ps) => {
+                        prev_title.as_deref() == Some(ps)
+                            || db_titles
+                                .as_ref()
+                                .and_then(|(ai, _)| ai.as_deref().map(str::trim))
+                                == Some(ps)
+                            || db_titles
+                                .as_ref()
+                                .and_then(|(_, orig)| orig.as_deref().map(str::trim))
+                                == Some(ps)
+                    }
+                };
+                if sticker_was_auto {
+                    obj.insert("sticker_text".to_string(), Value::String(trimmed_t.to_string()));
+                    obj.insert("hook_text".to_string(), Value::String(trimmed_t.to_string()));
+                }
             }
         }
         if let Some(tr) = payload.get("transcript").and_then(|s| s.as_str()) {

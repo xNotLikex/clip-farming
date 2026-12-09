@@ -606,6 +606,50 @@ fn test_whisper_progress_parsing() {
     assert_eq!(whisper::parse_whisper_progress_pct("unrelated line"), None);
 }
 
+#[test]
+fn test_save_title_updates_auto_speech_bubble() {
+    let _guard = env_lock().lock().unwrap();
+    let tmp = std::env::temp_dir().join(format!("cf_title_sync_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    unsafe {
+        std::env::set_var("CLIP_FARMING_DATA_DIR", &tmp);
+    }
+
+    let conn = db::open_connection().unwrap();
+    conn.execute(
+        "INSERT INTO clips (clip_id, streamer, original_title, ai_title, view_count, duration, status) VALUES ('c_title_sync', 'streamer_t', 'Alter Titel', 'Alter Titel', 100, 20.0, 'ready')",
+        [],
+    ).unwrap();
+    drop(conn);
+
+    fs::create_dir_all(config::get_metadata_dir()).unwrap();
+    let meta_path = config::get_metadata_dir().join("c_title_sync.json");
+    fs::write(
+        &meta_path,
+        r#"{"title":"Alter Titel","sticker_text":"Alter Titel","hook_text":"Alter Titel"}"#,
+    )
+    .unwrap();
+
+    // Speichern über Studio-Karte (nur `title` geändert, kein explizites `sticker_text`) -> Sprechblase muss mitziehen!
+    assert!(commands::save_clip_crop(
+        "c_title_sync".to_string(),
+        serde_json::json!({ "title": "Neuer viraler Titel!" })
+    )
+    .unwrap());
+
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["title"], "Neuer viraler Titel!");
+    assert_eq!(meta["sticker_text"], "Neuer viraler Titel!");
+    assert_eq!(meta["hook_text"], "Neuer viraler Titel!");
+
+    unsafe {
+        std::env::remove_var("CLIP_FARMING_DATA_DIR");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[tokio::test]
 #[ignore = "Live Twitch GQL network test"]
 async fn test_live_twitch_trymacs_and_hafenbande() {

@@ -2241,8 +2241,14 @@ async function downloadRawVideo(clipId, btn, evt) {
             const modalSubSize = document.getElementById('crop-sub-size-select');
             const modalSubCase = document.getElementById('crop-sub-case-select');
 
-            if (modalTitleInput) modalTitleInput.value = (cardTitleEl && cardTitleEl.value) || (cachedClip && cachedClip.title) || title || '';
-            if (modalStickerInput) modalStickerInput.value = (cachedClip && cachedClip.sticker_text) ? cachedClip.sticker_text : '';
+            const initTitle = (cardTitleEl && cardTitleEl.value) || (cachedClip && cachedClip.title) || title || '';
+            const rawCachedSticker = (cachedClip && cachedClip.sticker_text) ? cachedClip.sticker_text : '';
+            let cropStickerFollowsTitle = !rawCachedSticker.trim()
+                || (cachedClip && rawCachedSticker.trim() === (cachedClip.title || '').trim())
+                || rawCachedSticker.trim() === initTitle.trim();
+
+            if (modalTitleInput) modalTitleInput.value = initTitle;
+            if (modalStickerInput) modalStickerInput.value = cropStickerFollowsTitle ? initTitle : rawCachedSticker;
             if (modalSubPosSelect) modalSubPosSelect.value = (cardSubPosSelect && cardSubPosSelect.value) || (cachedClip && cachedClip.sub_position) || 'bottom';
             if (modalLayoutSelect) modalLayoutSelect.value = (cachedClip && cachedClip.layout_mode) ? cachedClip.layout_mode : 'auto';
             if (modalFilterSelect) modalFilterSelect.value = (cachedClip && cachedClip.cam_filter) ? cachedClip.cam_filter : 'none';
@@ -2255,8 +2261,6 @@ async function downloadRawVideo(clipId, btn, evt) {
             if (modalSubCase) modalSubCase.value = (cachedClip && cachedClip.sub_case) ? cachedClip.sub_case : 'uppercase';
 
             [
-                'crop-title-input',
-                'crop-sticker-text-input',
                 'crop-banner-style-select',
                 'crop-banner-position-select',
                 'crop-banner-size-select',
@@ -2273,6 +2277,28 @@ async function downloadRawVideo(clipId, btn, evt) {
                     el.onchange = () => draw916Preview();
                 }
             });
+
+            if (modalTitleInput) {
+                const syncTitleToBanner = () => {
+                    currentCropTitle = modalTitleInput.value.trim();
+                    if (modalStickerInput && cropStickerFollowsTitle) {
+                        modalStickerInput.value = modalTitleInput.value;
+                    }
+                    draw916Preview();
+                };
+                modalTitleInput.oninput = syncTitleToBanner;
+                modalTitleInput.onchange = syncTitleToBanner;
+            }
+            if (modalStickerInput) {
+                const onStickerEdit = () => {
+                    const stVal = modalStickerInput.value.trim();
+                    const tiVal = modalTitleInput ? modalTitleInput.value.trim() : '';
+                    cropStickerFollowsTitle = !stVal || stVal === tiVal;
+                    draw916Preview();
+                };
+                modalStickerInput.oninput = onStickerEdit;
+                modalStickerInput.onchange = onStickerEdit;
+            }
 
             const modal = document.getElementById('crop-modal');
             if (modal) {
@@ -2375,12 +2401,21 @@ async function downloadRawVideo(clipId, btn, evt) {
                             cropState.game.y = g.y_pct !== undefined ? g.y_pct : 0.0;
                         }
                     }
-                    if (meta.title) {
+                    if (meta.title && !(cardTitleEl && cardTitleEl.value)) {
                         currentCropTitle = meta.title;
-                        if (modalTitleInput && !cardTitleEl) modalTitleInput.value = meta.title;
+                        if (modalTitleInput) modalTitleInput.value = meta.title;
                     }
-                    if (modalStickerInput && meta.sticker_text !== undefined) {
-                        modalStickerInput.value = meta.sticker_text || '';
+                    const metaSticker = (meta.sticker_text || meta.hook_text || '').trim();
+                    const metaTitle = (meta.title || '').trim();
+                    const metaStickerWasAuto = !metaSticker || (metaTitle && metaSticker === metaTitle);
+                    if (modalStickerInput) {
+                        if (!metaStickerWasAuto) {
+                            cropStickerFollowsTitle = false;
+                            modalStickerInput.value = metaSticker;
+                        } else if (modalTitleInput) {
+                            cropStickerFollowsTitle = true;
+                            modalStickerInput.value = modalTitleInput.value;
+                        }
                     }
                     if (modalSubPosSelect) {
                         if (meta.subtitles_enabled === false) {
@@ -3238,7 +3273,9 @@ async function downloadRawVideo(clipId, btn, evt) {
             const bannerStyle = styleSelect ? styleSelect.value : 'badge_white';
             if (bannerStyle === 'none') return;
 
-            const rawText = (stickerInput ? stickerInput.value.trim() : '') || currentCropTitle || 'TikTok / Shorts Hook';
+            const titleInput = document.getElementById('crop-title-input');
+            const titleTextVal = titleInput ? titleInput.value.trim() : '';
+            const rawText = (stickerInput ? stickerInput.value.trim() : '') || titleTextVal || currentCropTitle || 'TikTok / Shorts Hook';
             if (!rawText) return;
             const bannerText = rawText.length > 34 ? rawText.slice(0, 32) + '…' : rawText;
 
